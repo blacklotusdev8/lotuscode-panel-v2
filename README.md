@@ -355,3 +355,37 @@ server {
 - الـ events بتتقص عند تجاوز حدود `MAX_RUN_EVENTS` / `MAX_RUN_EVENT_BYTES` ويظهر `eventsTruncated` في تفاصيل الـ run.
 - قائمة الموديلات ثابتة في `shared/constants.ts` (كتالوج OpenCode المجاني المدمج)؛ لتغييرها عدّل الملف و `AUTO_MODELS`.
 - الـ workflow الحالي بيشغّل `opencode` 2.6.4 ويثبّت Android SDK عند تفعيل خيار Android (بياخد حوالي 3 دقايق إضافية).
+
+---
+
+## Gotchas found by running it for real
+
+These are not theory. Each one broke a live run on 2026-12-25.
+
+**1. `repository_dispatch` accepts at most 10 properties in `client_payload`.**
+Sending 12 returns `422 Invalid request. No more than 10 properties are allowed; 12 were supplied.`
+The payload used to carry `request, context, repo, ref, model, model_mode, agent, android, telegram_chat,
+panel_run, session, panel_url`. `telegram_chat` and `session` are gone: the workflow falls back to
+`vars.TELEGRAM_CHAT_ID`, and every run starts a fresh opencode session anyway. If you add a field,
+remove one, and keep the test `buildClientPayload stays within GitHub's 10-property client_payload cap`
+passing.
+
+**2. Two workflows in one repo must not share a dispatch event type.**
+Every workflow listening for `repository_dispatch` receives every matching event. With v1
+(`opencode-agent.yml`) and v2 (`opencode-agent-v2.yml`) both listening for `opencode-request`, one
+panel message started two Actions runs, and the v1 run was heading for a commit on the base branch.
+v2 listens on `opencode-request-v2` and the panel dispatches that. The same applies to repo secrets
+and variables: they are shared across workflows, which is why v2 uses `PANEL_SECRET_V2` and
+`PANEL_URL_V2`.
+
+**3. On Cloudflare Workers, `request.headers.get("host")` is null.**
+The host lives in the URL, not in the headers. The same-origin guard compared `Origin` against that
+null and answered 403 to every browser write, while `curl` (which sends no Origin) worked - so the
+panel looked healthy from the command line and refused to create a session from the UI. Use
+`new URL(request.url).host`.
+
+**4. Free-plan Durable Objects must use SQLite storage.**
+`migrations[].new_sqlite_classes` is required; the key-value backend is paid-only. Also, the workerd
+binary that ships with wrangler can be older than the edge: a `compatibility_date` newer than the
+binary makes `vitest-pool-workers` refuse to start the runtime even though `wrangler deploy` accepted
+the date.
