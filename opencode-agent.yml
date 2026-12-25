@@ -1,0 +1,522 @@
+name: opencode-agent
+# A SILENT runner for private code. This repo is public, so every byte this workflow prints is published.
+# The design is therefore structural, not redacted: every step redirects its own stdout and stderr into
+# $RUNNER_TEMP/ci.log at the top, so the public log carries step names, pass/fail and exit codes and nothing
+# else. The request, the agent's event stream, the final report and the raw log are sent privately to the
+# private panel (behind its login) with X-Panel-Secret; the report is also the pull request body when a PR is
+# opened. Nothing here prints to stdout.
+#
+# What a reader of the public page still learns: that a run happened, when, how long it took, the target
+# repository's name, the model id, the branch name agent/<run id>, and whether it succeeded. No request text,
+# no report, no file name, no diff, no code.
+#
+# Why the private repo cannot host this itself: a probe run on blacklotus_conquer on 2026-12-19 failed with
+# "The job was not started because recent account payments have failed or your spending limit needs to be
+# increased." Hosted Actions are blocked there, which is why this workflow lives here and pulls the private
+# tree at run time with PRIVATE_REPO_TOKEN.
+#
+# Three ways in: the Actions "Run workflow" button, repository_dispatch (opencode-request) with
+# client_payload {request, context, repo, ref, model, model_mode, agent, android, telegram_chat, panel_run,
+# panel_url}, or the web panel (which dispatches the same event and receives the live stream back).
+on:
+  workflow_dispatch:
+    inputs:
+      request:
+        description: "What to build or fix, in your own words"
+        required: true
+        type: string
+      repo:
+        description: "Repository the agent works on"
+        required: false
+        type: choice
+        options:
+          - siacode-apps
+          - opencode-sandbox
+          - blacklotus_conquer
+          - talaby
+        default: siacode-apps
+      ref:
+        description: "Base branch to start from"
+        required: false
+        type: string
+        default: main
+      model:
+        description: "Free opencode model ids, comma-separated; the first that answers is used"
+        required: false
+        type: string
+        default: opencode/deepseek-v4.1-flash-free,opencode/nemotron-3.5-super-vl-free,opencode/hy4-flash-free,opencode/mimo-v2.6-flash-free,opencode/muse-ember-1.1-free,opencode/flint-v1.1-free,opencode/nemotron-3.5-lightning-free,opencode/iceman-free,opencode/big-pickle,opencode/subq-savant-1.4-free
+      context:
+        description: "Earlier turns of this conversation, sent with the message so the agent remembers them"
+        required: false
+        type: string
+        default: ""
+      session:
+        description: "opencode session id to continue (leave empty to start a new session)"
+        required: false
+        type: string
+        default: ""
+      model_mode:
+        description: "auto walks the model list; exact uses only the model given above and fails if it refuses"
+        required: false
+        type: choice
+        options:
+          - auto
+          - exact
+        default: auto
+      agent:
+        description: "opencode agent: build edits files, plan only reads"
+        required: false
+        type: string
+        default: build
+      android:
+        description: "Install the Android SDK, boot an emulator and attach the mobile MCP server (~3 min)"
+        required: false
+        type: boolean
+        default: false
+      telegram_chat:
+        description: "Telegram chat id to send the report to (leave empty for none)"
+        required: false
+        type: string
+        default: ""
+      panel_run:
+        description: "Run id from the panel (leave empty when starting from GitHub)"
+        required: false
+        type: string
+        default: ""
+      panel_url:
+        description: "Panel base URL for callbacks, e.g. https://panel.example.com (leave empty when starting from GitHub)"
+        required: false
+        type: string
+        default: ""
+  repository_dispatch:
+    types: [opencode-request]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: opencode-agent-${{ inputs.repo || github.event.client_payload.repo || 'opencode-sandbox' }}
+  cancel-in-progress: false
+
+env:
+  TARGET_REPO: ${{ inputs.repo || github.event.client_payload.repo || 'siacode-apps' }}
+  BASE_REF: ${{ inputs.ref || github.event.client_payload.ref || 'main' }}
+  MODEL: ${{ inputs.model || github.event.client_payload.model || 'opencode/deepseek-v4.1-flash-free,opencode/nemotron-3.5-super-vl-free,opencode/hy4-flash-free,opencode/mimo-v2.6-flash-free' }}
+  AGENT: ${{ inputs.agent || github.event.client_payload.agent || 'build' }}
+  MODEL_MODE: ${{ inputs.model_mode || github.event.client_payload.model_mode || 'auto' }}
+  OPENCODE_VERSION: "2.6.4"
+  MOBILE_MCP_VERSION: "1.0.23"
+  # Panel base URL. Prefer the PANEL_URL repository variable; the dispatch payload's panel_url is the fallback.
+  PANEL_BASE: ${{ vars.PANEL_URL || inputs.panel_url || github.event.client_payload.panel_url || '' }}
+  PANEL_RUN_ID: ${{ inputs.panel_run || github.event.client_payload.panel_run || '' }}
+  # The request is NOT in env: GitHub prints each step's env values into the log. Steps that need it read it
+  # from $GITHUB_EVENT_PATH, so the path is printed and the text never is.
+
+jobs:
+  agent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      # Tells the panel which GitHub Actions run is executing this request, so the panel can link to it and
+      # cancel it. Metadata only, hidden in ci.log, and never allowed to fail the job.
+      - name: Panel start (silent)
+        env:
+          PANEL_SECRET: ${{ secrets.PANEL_SECRET }}
+          GH_RUN_ID: ${{ github.run_id }}
+          GH_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          exec >> "$RUNNER_TEMP/ci.log" 2>&1
+          if [ -z "$PANEL_BASE" ] || [ -z "$PANEL_SECRET" ] || [ -z "$PANEL_RUN_ID" ]; then echo "panel not configured"; exit 0; fi
+          PANEL="${PANEL_BASE%/}"
+          BODY=$(jq -n --arg id "$PANEL_RUN_ID" --arg gh "$GH_RUN_ID" --arg url "$GH_RUN_URL" \
+            '{id:$id,state:"running",github_run_id:$gh,github_run_url:$url,phase:"runner"}')
+          CODE=$(curl -s --max-time 15 -o /dev/null -w '%{http_code}' -X POST "$PANEL/api/status" \
+            -H "X-Panel-Secret: $PANEL_SECRET" -H 'content-type: application/json' --data-binary "$BODY" || true)
+          echo "panel start: ${CODE:-failed}"
+
+      # A manual clone instead of actions/checkout: checkout prints the fetch, and the fetch of a private
+      # repo lists every branch and tag it sees - 1,010 branch lines and 393 tags in the first public run of
+      # this workflow. -q is the whole point of this step.
+      - name: Checkout (quiet)
+        env:
+          TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          exec >> "$RUNNER_TEMP/ci.log" 2>&1
+          set -e
+          git init -q .
+          git config user.name "opencode-agent"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add origin "https://x-access-token:${TOKEN}@github.com/blacklotusdev8/${TARGET_REPO}.git"
+          git fetch -q origin "${BASE_REF}"
+          git checkout -q FETCH_HEAD
+          git remote remove origin
+          echo "checked out $(git rev-parse HEAD)"
+
+      - name: Names
+        run: |
+          exec >> "$RUNNER_TEMP/ci.log" 2>&1
+          echo "BASE_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "BRANCH=agent/${GITHUB_RUN_ID}" >> "$GITHUB_ENV"
+          REQUEST=$(jq -r '.inputs.request // .client_payload.request // ""' "$GITHUB_EVENT_PATH")
+          if [ -z "$REQUEST" ]; then exit 1; fi
+          echo "request bytes: $(printf '%s' "$REQUEST" | wc -c)"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install opencode
+        run: |
+          exec >> "$RUNNER_TEMP/ci.log" 2>&1
+          npm install --global "@opencode/cli@${OPENCODE_VERSION}"
+
+      - name: Setup hook
+        run: |
+          exec >> "$RUNNER_TEMP/ci.log" 2>&1
+          if [ -f .opencode/ci-setup.sh ]; then bash .opencode/ci-setup.sh; else echo "no setup hook"; fi
+
+      - name: Cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.npm
+            ~/.gradle
+            ~/.android
+            ~/.cache/opencode
+          key: opencode-agent-${{ hashFiles('.opencode/ci-setup.sh') }}-${{ github.run_id }}
+          restore-keys: |
+            opencode-agent-${{ hashFiles('.opencode/ci-setup.sh') }}-
+
+      - name: KVM
+        if: inputs.android || github.event.client_payload.android == 'true'
+        continue-on-error: true
+        run: |
+          exec >> "$RUNNER_TEMP/ci.log" 2>&1
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Android and mobile MCP
+        if: inputs.android || github.event.client_payload.android == 'true'
+        timeout-minutes: 15
+        run: |
+          exec >> "$RUNNER_TEMP/ci.log" 2>&1
+          set -e
+          echo "ANDROID_USED=yes" >> "$GITHUB_ENV"
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          SDK="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          AVD="$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager"
+          yes | "$SDK" --licenses > /dev/null || true
+          "$SDK" --install "platform-tools" "platforms;android-34" "build-tools;34.0.0" \
+            "emulator" "system-images;android-34;google_apis;x86_64" > /dev/null
+          export ANDROID_AVD_HOME="$HOME/.android/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo no | "$AVD" create avd -n ci -k "system-images;android-34;google_apis;x86_64" --device "pixel_6" --force
+          if [ ! -f "$ANDROID_AVD_HOME/ci.ini" ]; then echo "AVD missing"; exit 1; fi
+          nohup "$ANDROID_HOME/emulator/emulator" -avd ci -no-window -no-audio -no-boot-anim \
+            -no-snapshot -no-metrics -gpu swiftshader_indirect > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          timeout 300 "$ANDROID_HOME/platform-tools/adb" wait-for-device || { echo "no device"; exit 1; }
+          for i in $(seq 1 60); do
+            if [ "$("$ANDROID_HOME/platform-tools/adb" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then
+              echo "booted after ~$((i*5))s"; break; fi
+            sleep 5
+          done
+          "$ANDROID_HOME/platform-tools/adb" devices
+          mkdir -p ~/.config/opencode
+          cat > ~/.config/opencode/opencode.json <<JSON
+          {
+            "\$schema": "https://opencode.ai/config.json",
+            "mcp": { "servers": { "mobile": { "type": "local", "command": ["npx", "-y", "@mobilenext/mobile-mcp@${MOBILE_MCP_VERSION}"] } } }
+          }
+          JSON
+
+      - name: Agent
+        id: agent
+        env:
+          PANEL: ${{ vars.PANEL_URL || inputs.panel_url || github.event.client_payload.panel_url || '' }}
+          PANEL_SECRET: ${{ secrets.PANEL_SECRET }}
+          PANEL_RUN: ${{ inputs.panel_run || github.event.client_payload.panel_run || '' }}
+          SESSION_IN: ${{ inputs.session || github.event.client_payload.session || '' }}
+        run: |
+          exec >> "$RUNNER_TEMP/ci.log" 2>&1
+          set +e
+          START_EPOCH=$(date +%s)
+          REQUEST=$(jq -r '.inputs.request // .client_payload.request // ""' "$GITHUB_EVENT_PATH")
+          CONTEXT=$(jq -r '.inputs.context // .client_payload.context // ""' "$GITHUB_EVENT_PATH")
+          if [ -n "$CONTEXT" ]; then REQUEST=$(printf 'Earlier in this conversation:\n%s\nNew message from the user:\n%s' "$CONTEXT" "$REQUEST"); fi
+          IFS=',' read -ra MODELS <<< "$MODEL"
+          # A picked model is the only model: no silent substitution, a refusal fails the run.
+          if [ "${MODEL_MODE:-auto}" = "exact" ]; then MODELS=("$MODEL"); fi
+          rc=1; USED=""; WAIT_MIN=""
+          : > "$RUNNER_TEMP/attempts.txt"
+
+          # While the agent works, tell the panel we are still alive (heartbeat every 20s). The trap stops the
+          # loop when this step ends, whether it succeeds or fails.
+          HB_PID=""
+          PANEL_OFF=1
+          if [ -n "$PANEL" ] && [ -n "$PANEL_SECRET" ] && [ -n "$PANEL_RUN" ]; then
+            PANEL="${PANEL%/}"
+            PANEL_OFF=0
+            (
+              while true; do
+                sleep 20
+                curl -s --max-time 10 -o /dev/null -X POST "$PANEL/api/heartbeat" \
+                  -H "X-Panel-Secret: $PANEL_SECRET" -H 'content-type: application/json' \
+                  --data-binary "$(jq -n --arg id "$PANEL_RUN" '{id:$id}')" || true
+              done
+            ) &
+            HB_PID=$!
+            trap 'kill "$HB_PID" 2>/dev/null || true' EXIT
+          fi
+
+          # Forwards parsed NDJSON events to the panel as they arrive, batched (60 events or 400 KB, at most
+          # 800ms apart). Parsed objects are JSON-encoded once per batch. Short timeout, silent; a missing panel
+          # never stalls the agent because stdin is always drained.
+          cat > "$RUNNER_TEMP/forward.js" <<'JS'
+          const P = (process.env.PANEL || "").replace(/\/+$/, "");
+          const S = process.env.PANEL_SECRET || "";
+          const R = process.env.PANEL_RUN || "";
+          const URL = P + "/api/events";
+          const off = !P || !S || !R;
+          const MAX_EVENTS = 60;
+          const MAX_BYTES = 400000;
+          let buf = [], bufBytes = 0, partial = "", chain = Promise.resolve();
+          function parseLine(line) {
+            try {
+              const value = JSON.parse(line);
+              if (value && typeof value === "object" && !Array.isArray(value)) return value;
+            } catch (e) {}
+            return { type: "raw", text: line.slice(0, 50000) };
+          }
+          async function send(events) {
+            if (off || !events.length) return;
+            const body = JSON.stringify({ run: R, events: events });
+            for (let attempt = 0; attempt < 3; attempt++) {
+              const ctrl = new AbortController();
+              const timer = setTimeout(function () { ctrl.abort(); }, 6000);
+              try {
+                const res = await fetch(URL, {
+                  method: "POST",
+                  headers: { "content-type": "application/json", "X-Panel-Secret": S },
+                  body: body,
+                  signal: ctrl.signal
+                });
+                clearTimeout(timer);
+                await res.arrayBuffer().catch(function () {});
+                if (res.ok) return;
+                if (res.status >= 400 && res.status < 500 && res.status !== 429) return;
+              } catch (e) {
+                clearTimeout(timer);
+              }
+              await new Promise(function (resolve) { setTimeout(resolve, 400 * (attempt + 1)); });
+            }
+          }
+          function flush() {
+            if (off || !buf.length) return;
+            const batch = buf;
+            buf = [];
+            bufBytes = 0;
+            chain = chain.then(function () { return send(batch); }).catch(function () {});
+          }
+          function enqueue(line) {
+            const event = parseLine(line);
+            buf.push(event);
+            bufBytes += Buffer.byteLength(JSON.stringify(event), "utf8") + 1;
+            if (buf.length >= MAX_EVENTS || bufBytes >= MAX_BYTES) flush();
+          }
+          const iv = setInterval(function () { if (buf.length) flush(); }, 800);
+          if (iv.unref) iv.unref();
+          process.stdin.setEncoding("utf8");
+          process.stdin.on("data", function (d) {
+            partial += d;
+            let i;
+            while ((i = partial.indexOf("\n")) >= 0) {
+              const line = partial.slice(0, i);
+              partial = partial.slice(i + 1);
+              if (line.trim()) enqueue(line);
+            }
+          });
+          let done = false;
+          function finish() {
+            if (done) return;
+            done = true;
+            if (partial.trim()) { enqueue(partial); partial = ""; }
+            flush();
+            clearInterval(iv);
+            chain.then(function () { setTimeout(function () { process.exit(0); }, 250); });
+          }
+          process.stdin.on("end", finish);
+          process.stdin.on("error", finish);
+          JS
+
+          for m in "${MODELS[@]}"; do
+            m="$(printf '%s' "$m" | tr -d ' ')"
+            [ -z "$m" ] && continue
+            echo "--- $m"
+            if [ "$PANEL_OFF" = "0" ]; then
+              curl -s --max-time 10 -o /dev/null -X POST "$PANEL/api/status" \
+                -H "X-Panel-Secret: $PANEL_SECRET" -H 'content-type: application/json' \
+                --data-binary "$(jq -n --arg id "$PANEL_RUN" --arg m "$m" '{id:$id,state:"running",phase:"model",model:$m}')" || true
+            fi
+            FULL_REQUEST="$(printf '%s\n\n%s' "$REQUEST" "When you are done, end with a short report for someone reading this on a phone: what you changed and why, file by file, in plain language and in the language of the request above. No diff, no code blocks, no file contents, no credentials.")"
+            : > "$RUNNER_TEMP/agent.ndjson"
+            SESS_ARGS=()
+            if [ -n "$SESSION_IN" ]; then SESS_ARGS=(--session "$SESSION_IN"); fi
+            # --thinking makes opencode emit reasoning events alongside text, tool_use and step_finish.
+            opencode run --standalone --auto --archived "${SESS_ARGS[@]}" --model "$m" --agent "$AGENT" --thinking --format json "$FULL_REQUEST" \
+              2> "$RUNNER_TEMP/agent.err" | tee "$RUNNER_TEMP/agent.ndjson" | node "$RUNNER_TEMP/forward.js"
+            rc=${PIPESTATUS[0]}
+            if [ "$rc" = "0" ]; then USED="$m"; echo "$m|answered|" >> "$RUNNER_TEMP/attempts.txt"; break; fi
+            MS=$(grep -o '"retryAfterMs":[0-9]*' "$RUNNER_TEMP/agent.ndjson" 2>/dev/null | head -1 | cut -d: -f2)
+            if [ -n "$MS" ]; then WAIT_MIN=$(( MS / 60000 )); fi
+            echo "$m|refused|${WAIT_MIN:-}" >> "$RUNNER_TEMP/attempts.txt"
+          done
+          echo "duration_s=$(( $(date +%s) - START_EPOCH ))" >> "$GITHUB_OUTPUT"
+          echo "ndjson_bytes=$(wc -c < "$RUNNER_TEMP/agent.ndjson" 2>/dev/null || echo 0)" >> "$GITHUB_OUTPUT"
+          # The session id is what lets the next chat message continue this conversation.
+          SESSION_ID=$(jq -r '(.sessionID // .part.sessionID // .data.sessionID // empty) | select(type == "string" and length > 0)' "$RUNNER_TEMP/agent.ndjson" 2>/dev/null | head -1)
+          echo "session_id=$SESSION_ID" >> "$GITHUB_OUTPUT"
+          echo "model_used=$USED" >> "$GITHUB_OUTPUT"
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          echo "wait_min=$WAIT_MIN" >> "$GITHUB_OUTPUT"
+          # part.text is a delta, so the report is the concatenation of every text delta. -j avoids adding
+          # newlines between deltas. Keep the last 6000 bytes so the report fits comfortably in the payload.
+          jq -j 'select(.type=="text") | .part.text // empty' "$RUNNER_TEMP/agent.ndjson" 2>/dev/null | tail -c 6000 > "$RUNNER_TEMP/agent.txt" || true
+
+      # THE ONE PLACE TELEGRAM GOES. When he sends a bot token, store it as the Actions secret
+      # TELEGRAM_BOT_TOKEN and set telegram_chat on the dispatch (or paste the chat id into the Run workflow
+      # form). Nothing else changes: this step sends the report text and the run link, and it stays silent
+      # until the secret exists.
+      - name: Telegram (inactive until TELEGRAM_BOT_TOKEN exists)
+        if: always()
+        env:
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT: ${{ inputs.telegram_chat || github.event.client_payload.telegram_chat || vars.TELEGRAM_CHAT_ID }}
+        run: |
+          exec >> "$RUNNER_TEMP/ci.log" 2>&1
+          if [ -z "$TG_TOKEN" ] || [ -z "$TG_CHAT" ]; then echo "telegram not configured"; exit 0; fi
+          MSG="$(printf '%s\n\n%s' "$(head -c 3500 "$RUNNER_TEMP/agent.txt" 2>/dev/null)" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID")"
+          RESP=$(curl -s -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${TG_CHAT}" --data-urlencode "text=${MSG}")
+          echo "telegram: $(printf '%s' "$RESP" | jq -r '.ok, (.description // "")' 2>/dev/null | tr '\n' ' ')"
+
+      - name: Publish privately
+        id: publish
+        if: always()
+        run: |
+          exec >> "$RUNNER_TEMP/ci.log" 2>&1
+          set +e
+          TOKEN_PUSH="$TOKEN"
+          git config user.name "opencode-agent"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # The agent's work travels to a private branch of the target repo, and the report becomes the PR body.
+          # The raw log, the report and the event stream go to the panel (private, behind its login) instead of
+          # the target repo, because the repo the agent works in can be public and nothing of the log is written there.
+          if [ -z "$(git status --porcelain)" ]; then echo "nothing to publish"; exit 0; fi
+          git checkout -b "$BRANCH"
+          git add -A
+          DEL=$(git diff --cached --diff-filter=D --name-only | wc -l)
+          if [ "$DEL" -gt 5 ]; then echo "refusing: $DEL deletions"; exit 1; fi
+          git commit -q -m "agent: run ${GITHUB_RUN_ID}"
+          git push "https://x-access-token:${TOKEN_PUSH}@github.com/blacklotusdev8/${TARGET_REPO}.git" "HEAD:refs/heads/${BRANCH}"
+          echo "branch=${BRANCH}" >> "$GITHUB_OUTPUT"
+          {
+            echo "## What the agent did"
+            echo
+            head -c 5000 "$RUNNER_TEMP/agent.txt" 2>/dev/null || echo "(no report)"
+            echo
+            echo "---"
+            echo "Live stream, report and raw log: in the private panel (behind the login)."
+            echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          } > "$RUNNER_TEMP/pr-body.md"
+          if gh pr create --repo "blacklotusdev8/${TARGET_REPO}" --base "$BASE_REF" --head "$BRANCH" \
+               --title "agent: run ${GITHUB_RUN_ID}" --body-file "$RUNNER_TEMP/pr-body.md" > "$RUNNER_TEMP/pr.txt" 2>&1; then
+            echo "pr=$(cat "$RUNNER_TEMP/pr.txt")" >> "$GITHUB_OUTPUT"
+          else
+            echo "pr_error=1" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+
+      # Posts the outcome to the private panel. Silent on purpose: the request, the report and any error go in
+      # the body of an authenticated POST, never to the public log or summary. Inactive until PANEL_SECRET exists.
+      # Request bodies are written to files (jq --rawfile) so large transcripts and logs never hit argv limits.
+      - name: Panel report (silent)
+        if: always()
+        env:
+          PANEL: ${{ vars.PANEL_URL || inputs.panel_url || github.event.client_payload.panel_url || '' }}
+          PANEL_SECRET: ${{ secrets.PANEL_SECRET }}
+          PANEL_RUN: ${{ inputs.panel_run || github.event.client_payload.panel_run || '' }}
+          GH_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          MODEL_USED: ${{ steps.agent.outputs.model_used }}
+          RC: ${{ steps.agent.outputs.rc }}
+          BRANCH_NAME: ${{ env.BRANCH }}
+          PR_URL: ${{ steps.publish.outputs.pr }}
+          DURATION: ${{ steps.agent.outputs.duration_s }}
+          SESSION_ID: ${{ steps.agent.outputs.session_id }}
+          NBYTES: ${{ steps.agent.outputs.ndjson_bytes }}
+        run: |
+          exec >> "$RUNNER_TEMP/ci.log" 2>&1
+          if [ -z "$PANEL" ] || [ -z "$PANEL_SECRET" ] || [ -z "$PANEL_RUN" ]; then echo "panel not configured"; exit 0; fi
+          PANEL="${PANEL%/}"
+          REQ=$(jq -r '.inputs.request // .client_payload.request // ""' "$GITHUB_EVENT_PATH")
+          STATE=ok; [ "${RC}" = "0" ] || STATE=failed
+          DURATION="${DURATION//[^0-9]/}"; NBYTES="${NBYTES//[^0-9]/}"
+          # The transcript is capped before it leaves the runner; the full log lives on the panel. Only the
+          # byte counts are ever echoed, never the content.
+          CAP=400000
+          : > "$RUNNER_TEMP/report.txt"; [ -f "$RUNNER_TEMP/agent.txt" ] && cp "$RUNNER_TEMP/agent.txt" "$RUNNER_TEMP/report.txt"
+          : > "$RUNNER_TEMP/tx.json"
+          if [ -f "$RUNNER_TEMP/agent.ndjson" ]; then head -c "$CAP" "$RUNNER_TEMP/agent.ndjson" > "$RUNNER_TEMP/tx.json" 2>/dev/null || true; fi
+          : > "$RUNNER_TEMP/attempts.payload.txt"; [ -f "$RUNNER_TEMP/attempts.txt" ] && cp "$RUNNER_TEMP/attempts.txt" "$RUNNER_TEMP/attempts.payload.txt"
+          echo "transcript bytes sent: $(wc -c < "$RUNNER_TEMP/tx.json") of ${NBYTES:-0}"
+          jq -n --arg id "$PANEL_RUN" --arg req "$REQ" --arg model "${MODEL_USED:-}" --arg state "$STATE" \
+            --arg finished "$(date -u +%FT%TZ)" --rawfile report "$RUNNER_TEMP/report.txt" \
+            --arg branch "${BRANCH_NAME:-}" --arg pr "${PR_URL:-}" --rawfile tx "$RUNNER_TEMP/tx.json" \
+            --argjson dur "${DURATION:-0}" --argjson tbytes "${NBYTES:-0}" --arg session "${SESSION_ID:-}" \
+            --rawfile attempts "$RUNNER_TEMP/attempts.payload.txt" \
+            --arg gh "${GITHUB_RUN_ID:-}" --arg ghurl "$GH_RUN_URL" \
+            '{id:$id,request:$req,model:$model,state:$state,finished:$finished,report:$report,branch:$branch,pr:$pr,transcript:$tx,duration:$dur,transcript_bytes:$tbytes,session:$session,attempts:$attempts,github_run_id:$gh,github_run_url:$ghurl}' \
+            > "$RUNNER_TEMP/report-body.json"
+          CODE=$(curl -s --max-time 30 -o /dev/null -w '%{http_code}' -X POST "$PANEL/api/report" \
+            -H "X-Panel-Secret: $PANEL_SECRET" -H 'content-type: application/json' --data-binary "@$RUNNER_TEMP/report-body.json" || true)
+          echo "panel: ${CODE:-failed}"
+          # The raw log lives with the panel (private, behind the login), because the work repo can be public.
+          tail -c 400000 "$RUNNER_TEMP/ci.log" > "$RUNNER_TEMP/log-tail.txt" 2>/dev/null || : > "$RUNNER_TEMP/log-tail.txt"
+          jq -n --arg id "$PANEL_RUN" --rawfile log "$RUNNER_TEMP/log-tail.txt" '{id:$id,log:$log}' > "$RUNNER_TEMP/log-body.json"
+          LOGCODE=$(curl -s --max-time 30 -o /dev/null -w '%{http_code}' -X POST "$PANEL/api/log" \
+            -H "X-Panel-Secret: $PANEL_SECRET" -H 'content-type: application/json' --data-binary "@$RUNNER_TEMP/log-body.json" || true)
+          echo "panel log: ${LOGCODE:-failed}"
+
+      # The public summary carries metadata only: run id, model, status, and where the private output is.
+      - name: Summary (metadata only)
+        if: always()
+        env:
+          MODEL_USED: ${{ steps.agent.outputs.model_used }}
+          RC: ${{ steps.agent.outputs.rc }}
+          WAIT_MIN: ${{ steps.agent.outputs.wait_min }}
+          PR_URL: ${{ steps.publish.outputs.pr }}
+        run: |
+          {
+            echo "### run ${GITHUB_RUN_ID} - ${TARGET_REPO}"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| result | $([ "${RC}" = "0" ] && echo ok || echo failed) |"
+            echo "| model | \`${MODEL_USED:-none answered}\` |"
+            echo "| branch | \`${BRANCH}\` |"
+            echo ""
+            if [ "${RC}" != "0" ] && [ -n "${WAIT_MIN}" ]; then
+              echo "The free quota is used up for now; nothing of your code was changed. Try again in about ${WAIT_MIN} minutes."
+              echo ""
+              echo "الحصة المجانية خلصت مؤقتًا. مفيش أي تغيير حصل في الكود. جرّب تاني بعد حوالي ${WAIT_MIN} دقيقة."
+              echo ""
+            fi
+            echo "The report, the live event stream and the raw log are on the private panel (behind its login) when the panel is configured, and the report is the pull request body when a pull request was opened."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Fail if the agent failed
+        if: steps.agent.outputs.rc != '0'
+        run: exit 1

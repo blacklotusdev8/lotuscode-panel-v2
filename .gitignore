@@ -1,0 +1,19 @@
+# dependencies
+node_modules/
+
+# frontend build output
+web/dist/
+
+# local panel data: threads, runs, reports, event streams and raw logs (private!)
+data/
+
+# environment and local secrets
+.env
+.env.*
+!.env.example
+
+# logs and OS junk
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db

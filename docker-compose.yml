@@ -1,0 +1,20 @@
+services:
+  panel:
+    build: .
+    image: opencode-web-panel:latest
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      PORT: "8787"
+      HOST: 0.0.0.0
+      DATA_DIR: /app/data
+      WEB_DIST: /app/web/dist
+    ports:
+      - "8787:8787"
+    volumes:
+      - panel-data:/app/data
+
+volumes:
+  panel-data:
