@@ -1,0 +1,29 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "lotuscode-panel-v2",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-08-22",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": {
+    "directory": "./web/dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application"
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "PANEL", "class_name": "PanelDO" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["PanelDO"] }],
+  "observability": { "enabled": true },
+  "vars": {
+    "BRIDGE_MODE": "github",
+    "GITHUB_OWNER": "blacklotusdev8",
+    "GITHUB_REPO": "lotuscode-runner",
+    "GITHUB_WORKFLOW_FILE": "opencode-agent-v2.yml",
+    "ALLOWED_REPOS": "lotuscode-apps",
+    "DEFAULT_REPO": "lotuscode-apps",
+    "DEFAULT_REF": "main",
+    "AUTO_MODELS": "opencode/deepseek-v4.1-flash-free,opencode/hy4-flash-free,opencode/mimo-v2.6-flash-free",
+    "PUBLIC_URL": "https://lotuscode-panel-v2.blacklotusdev8.workers.dev",
+    "SESSION_TTL_DAYS": "30"
+  }
+}
