@@ -389,3 +389,36 @@ panel looked healthy from the command line and refused to create a session from 
 binary that ships with wrangler can be older than the edge: a `compatibility_date` newer than the
 binary makes `vitest-pool-workers` refuse to start the runtime even though `wrangler deploy` accepted
 the date.
+
+**5. The Durable Object name is the panel's storage identity, not a label.**
+Every thread, run, event and session lives under `env.PANEL.idFromName(PANEL_OBJECT_NAME)` in
+`src/index.ts`. Renaming that string does not move the panel - it starts an empty object and orphans
+everything in the old one, including a session someone is in the middle of. It is pinned to
+`panel-sessions`, and the test `pins the Durable Object name so a deploy cannot orphan the panel`
+fails if the value changes, so a rename has to be deliberate and has to migrate the old object's
+SQLite first. Rule: **never change the object name to force a deploy through.** If the edge is
+serving old code, wait for the object to be evicted, or use a new object name only when you accept
+losing the old data.
+
+**6. A deploy does not always restart a live Durable Object.**
+While a Durable Object instance is alive it can keep running the previous script version, so right
+after `wrangler deploy` the panel can answer with old code for minutes. `/api/health` reports the
+version from the worker entry, which updates immediately - that proves the upload landed, not that
+the object is on the new code. Check a route that changed before believing a fix is live, and prefer
+deploying when no session is open. State itself is safe: it is in the object's SQLite, so a deploy
+never loses threads, runs or reports.
+
+## Sessions: one Actions run, many turns
+
+A panel thread is a conversation; a **session** is one Actions run; each message inside it is a
+**turn**. The first message dispatches `repository_dispatch` once and starts the job. Every later
+message is queued in the panel and handed to the already-running job through `/api/session/next`, so
+it costs no new run, no checkout, no cold start. The job ends when someone presses Stop, when the
+session hits its own 5h45m cap (before GitHub's 6-hour limit), or when the job dies.
+
+A session is only reused while its runner keeps signalling: the runner beats every 20s during a turn
+and polls for the next turn every ~27s while idle, and either one counts as a heartbeat. If nothing
+arrives for 90s (three missed signals, `SESSION_STALE_MS`) the panel marks the session **dead** with
+a reason, fails any turn nobody will run, and the next message starts a fresh session and a fresh
+run. Without that, a job cancelled from the GitHub UI would leave a session that looks open forever
+and a spinner that never resolves.
