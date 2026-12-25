@@ -1,5 +1,5 @@
 name: docker-image
-# Builds the panel image and pushes it to GHCR so a container host can pull it by name.
+# Builds the panel image and pushes it to GHCR and Docker Hub so a container host can pull it by name.
 on:
   push:
     branches: [main]
@@ -28,8 +28,15 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/login-action@v3
+        with:
+          registry: docker.io
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
       - uses: docker/build-push-action@v6
         with:
           context: .
           push: true
-          tags: ghcr.io/blacklotusdev8/lotuscode-panel-v2:latest
+          tags: |
+            ghcr.io/blacklotusdev8/lotuscode-panel-v2:latest
+            docker.io/blacklotusdev8/lotuscode-panel-v2:latest
