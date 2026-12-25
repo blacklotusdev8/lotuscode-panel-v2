@@ -1,6 +1,14 @@
 import { PanelDO } from "./panel";
 import type { Env } from "./config";
 
+/**
+ * The Durable Object id every panel request is routed to. This string is the panel's storage identity:
+ * every thread, run, event and session lives under it, so changing it does not "move" the panel, it
+ * starts an empty one and orphans everything in the old object. Keep it pinned - a deploy must never
+ * change it, and a test asserts the exact value so a change has to be deliberate.
+ */
+export const PANEL_OBJECT_NAME = "panel-sessions";
+
 export { PanelDO };
 
 /**
@@ -20,7 +28,7 @@ export default {
       });
     }
     if (url.pathname.startsWith("/api/")) {
-      const id = env.PANEL.idFromName("panel-sessions");
+      const id = env.PANEL.idFromName(PANEL_OBJECT_NAME);
       return env.PANEL.get(id).fetch(request);
     }
     return env.ASSETS.fetch(request);

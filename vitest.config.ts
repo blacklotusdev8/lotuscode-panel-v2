@@ -54,6 +54,8 @@ export default defineConfig({
           PANEL_SECRET: "test-panel-secret",
           SESSION_SECRET: "test-session-secret",
           GITHUB_DISPATCH_TOKEN: "test-github-token",
+          // Two seconds, so the liveness test does not sleep for the production 90s window.
+          SESSION_STALE_MS: "2",
         },
       },
     }),

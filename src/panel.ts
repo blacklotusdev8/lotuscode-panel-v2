@@ -185,6 +185,55 @@ export class PanelDO implements DurableObject {
     });
   }
 
+  /** Record that the runner is alive: every next-turn poll and every beat counts. */
+  private touchSession(session: SessionRecord): void {
+    session.lastSeenAt = nowIso();
+    this.store.saveSession(session);
+  }
+
+  /**
+   * A session whose runner stopped signalling is a corpse: the job was cancelled from GitHub, the runner
+   * crashed, or the six-hour cap killed it before it could say so. Nothing will ever answer its queue, so
+   * the panel marks it dead with a reason and fails the turns nobody will run, instead of leaving a
+   * spinner that never resolves.
+   */
+  private reapSession(session: SessionRecord): boolean {
+    if (session.state !== "open") return false;
+    const seen = Date.parse(session.lastSeenAt || session.createdAt);
+    if (Number.isFinite(seen) && Date.now() - seen < this.config.sessionStaleMs) return false;
+    const seconds = Math.round(this.config.sessionStaleMs / 1000);
+    const reason = `The runner stopped answering ${seconds}s ago, so this session ended. Nothing was running; send the message again to start a new one.`;
+    const orphans = [...session.queue.map((turn) => turn.runId)];
+    if (session.currentRunId) orphans.push(session.currentRunId);
+    session.queue = [];
+    session.state = "dead";
+    session.reason = reason;
+    session.closedAt = nowIso();
+    session.currentRunId = undefined;
+    this.store.saveSession(session);
+    for (const runId of orphans) {
+      const run = this.store.getRun(runId);
+      if (!run || isTerminalState(run.state)) continue;
+      const failed = this.store.patchRun(runId, {
+        state: "failed",
+        error: reason,
+        finishedAt: nowIso(),
+        cancelRequested: false,
+      } as Partial<RunRecord>);
+      if (failed) this.publishRun(failed);
+    }
+    this.notifySession(session.id);
+    return true;
+  }
+
+  /** The session that may take another turn, after reaping one whose runner is gone. */
+  private liveSessionForThread(threadId: string): SessionRecord | undefined {
+    const session = this.store.openSessionForThread(threadId);
+    if (!session) return undefined;
+    if (this.reapSession(session)) return undefined;
+    return session;
+  }
+
   /**
    * Stop a session whose current turn has already finished: the Actions job is alive and parked in its
    * next-turn poll, so cancelling it is the only thing that ends it. The last turn is marked cancelled so
@@ -227,6 +276,7 @@ export class PanelDO implements DurableObject {
       githubRunId: session.githubRunId,
       githubRunUrl: session.githubRunUrl,
       reason: session.reason,
+      lastSeenAt: session.lastSeenAt,
       createdAt: session.createdAt,
     };
   }
@@ -519,6 +569,7 @@ export class PanelDO implements DurableObject {
       const body = await readJson(request);
       const session = this.store.getSession(asString(body.session));
       if (!session) throw new HttpError(404, "Session not found.", "SESSION_NOT_FOUND");
+      this.touchSession(session);
       const deadline = Date.now() + 25_000;
       for (;;) {
         const turn = session.queue.shift();
@@ -549,7 +600,7 @@ export class PanelDO implements DurableObject {
       const ghUrl = sanitizeHttpUrl(body.github_run_url);
       if (ghId) session.githubRunId = ghId;
       if (ghUrl) session.githubRunUrl = ghUrl;
-      this.store.saveSession(session);
+      this.touchSession(session);
       const runId = asString(body.run).trim() || session.currentRunId;
       if (runId) {
         const run = this.store.getRun(runId);
@@ -605,7 +656,9 @@ export class PanelDO implements DurableObject {
     const threadMatch = path.match(/^\/api\/threads\/([^/]+)$/u);
     if (threadMatch && method === "GET") {
       const thread = this.requireThread(decodeURIComponent(threadMatch[1]));
-      return json({ thread: this.store.getThreadDetail(thread.id), session: this.sessionSummary(this.store.openSessionForThread(thread.id)) });
+      const live = this.liveSessionForThread(thread.id);
+      const shown = live ?? this.store.listSessions().find((candidate) => candidate.threadId === thread.id);
+      return json({ thread: this.store.getThreadDetail(thread.id), session: this.sessionSummary(shown) });
     }
 
     if (threadMatch && method === "PATCH") {
@@ -640,7 +693,7 @@ export class PanelDO implements DurableObject {
       const settings = normalizeSettings(body.settings ?? thread.settings, this.config);
       this.store.updateThreadSettings(thread, settings, true);
 
-      const open = this.store.openSessionForThread(thread.id);
+      const open = this.liveSessionForThread(thread.id);
       if (open) {
         // The session's Actions run is already alive: queue the turn instead of paying for a new run.
         const run = this.store.createRun(thread, message, settings);

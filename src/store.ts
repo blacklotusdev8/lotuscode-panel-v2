@@ -28,9 +28,11 @@ export interface SessionTurn {
 export interface SessionRecord {
   id: string;
   threadId: string;
-  state: "open" | "stopping" | "closed";
+  state: "open" | "stopping" | "closed" | "dead";
   createdAt: string;
   updatedAt: string;
+  /** Last time the runner proved it was alive (a next-turn poll or a beat). */
+  lastSeenAt?: string;
   closedAt?: string;
   reason?: string;
   githubRunId?: string;
@@ -89,7 +91,10 @@ export class Store {
     for (const row of this.sql.exec("SELECT id, json FROM sessions").toArray()) {
       try {
         const parsed = JSON.parse(String(row.json)) as SessionRecord;
-        if (parsed && typeof parsed.id === "string" && Array.isArray(parsed.queue)) this.sessions.set(parsed.id, parsed);
+        if (parsed && typeof parsed.id === "string" && Array.isArray(parsed.queue)) {
+          if (!parsed.lastSeenAt) parsed.lastSeenAt = parsed.updatedAt || parsed.createdAt;
+          this.sessions.set(parsed.id, parsed);
+        }
       } catch {
         // skip unreadable row
       }
@@ -231,6 +236,7 @@ export class Store {
       state: "open",
       createdAt: now,
       updatedAt: now,
+      lastSeenAt: now,
       queue: [],
     };
     this.sessions.set(session.id, session);

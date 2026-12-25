@@ -18,6 +18,8 @@ export interface AppConfig {
   panelSecret: string;
   sessionSecret: string;
   sessionTtlMs: number;
+  /** How long a session may go without a heartbeat before the panel treats its runner as gone. */
+  sessionStaleMs: number;
   publicUrl: string;
   bridgeMode: BridgeMode;
   githubOwner: string;
@@ -59,6 +61,7 @@ export interface Env {
   DEFAULT_REF?: string;
   AUTO_MODELS?: string;
   SESSION_TTL_DAYS?: string;
+  SESSION_STALE_MS?: string;
   MAX_MESSAGE_CHARS?: string;
   MAX_MESSAGE_BYTES?: string;
   CONTEXT_BYTES?: string;
@@ -135,6 +138,11 @@ export function loadConfig(env: Env): AppConfig {
     panelSecret,
     sessionSecret,
     sessionTtlMs: intFromEnv(env.SESSION_TTL_DAYS, 30, 1, 365) * 24 * 60 * 60 * 1000,
+    // A healthy session signals at least every 27s (the next-turn long poll returns after 25s and the
+    // runner sleeps 2s before polling again) or every 20s (the beat during a turn). 90s is three missed
+    // signals, so a runner that pauses under load is not mistaken for a dead one, while a killed job is
+    // noticed well inside the time a person would sit waiting for an answer.
+    sessionStaleMs: intFromEnv(env.SESSION_STALE_MS, 90, 2, 3600) * 1000,
     publicUrl,
     bridgeMode,
     githubOwner,
