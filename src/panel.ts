@@ -10,7 +10,7 @@ import {
 } from "./lib/events";
 import { BridgeError, GitHubBridge, type Bridge, type DispatchRequest } from "./github";
 import { Hub } from "./hub";
-import { Store, isActiveState, isTerminalState, type RunRecord, type ThreadRecord } from "./store";
+import { Store, isActiveState, isTerminalState, type RunRecord, type SessionRecord, type ThreadRecord } from "./store";
 import {
   HttpError,
   asNumber,
@@ -63,6 +63,7 @@ export class PanelDO implements DurableObject {
   private bridge: Bridge;
   private limiter = new LoginLimiter();
   private cancelInFlight = new Set<string>();
+  private sessionWaiters = new Map<string, Array<() => void>>();
 
   constructor(
     private readonly ctx: DurableObjectState,
@@ -159,6 +160,90 @@ export class PanelDO implements DurableObject {
       if (error instanceof HttpError) throw error;
       throw new HttpError(403, "Cross-origin request blocked.", "BAD_ORIGIN");
     }
+  }
+
+  // ---------- sessions ----------
+  private notifySession(sessionId: string): void {
+    const waiters = this.sessionWaiters.get(sessionId);
+    if (!waiters) return;
+    this.sessionWaiters.delete(sessionId);
+    for (const resolve of waiters) resolve();
+  }
+
+  private waitForSession(sessionId: string, ms: number): Promise<void> {
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      const done = (): void => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      const waiters = this.sessionWaiters.get(sessionId) ?? [];
+      waiters.push(done);
+      this.sessionWaiters.set(sessionId, waiters);
+      setTimeout(done, Math.max(0, ms));
+    });
+  }
+
+  /**
+   * Stop a session whose current turn has already finished: the Actions job is alive and parked in its
+   * next-turn poll, so cancelling it is the only thing that ends it. The last turn is marked cancelled so
+   * the panel shows the session ended rather than a run that quietly finished.
+   */
+  private async stopIdleSession(session: SessionRecord, run: RunRecord): Promise<void> {
+    session.state = "stopping";
+    this.store.saveSession(session);
+    this.notifySession(session.id);
+    const ghRunId = run.githubRunId || session.githubRunId;
+    if (this.config.bridgeMode === "github" && ghRunId) {
+      try {
+        await this.bridge.cancel({ ...run, githubRunId: ghRunId });
+      } catch (error) {
+        // The job may have already ended (six-hour cap, runner crash): closing the session still matters.
+        console.log("stopIdleSession cancel failed", error instanceof Error ? error.message : error);
+      }
+    }
+    this.closeSession(session, "stopped from the panel");
+    const patched = this.store.patchRun(run.id, { state: "cancelled", cancelRequested: false, finishedAt: nowIso() } as Partial<RunRecord>);
+    if (patched) this.publishRun(patched);
+  }
+
+  private closeSession(session: SessionRecord, reason: string): void {
+    session.state = "closed";
+    session.reason = reason;
+    session.closedAt = nowIso();
+    session.currentRunId = undefined;
+    this.store.saveSession(session);
+    this.notifySession(session.id);
+  }
+
+  private sessionSummary(session: SessionRecord | undefined): Record<string, unknown> | null {
+    if (!session) return null;
+    return {
+      id: session.id,
+      state: session.state,
+      queued: session.queue.length,
+      currentRunId: session.currentRunId,
+      githubRunId: session.githubRunId,
+      githubRunUrl: session.githubRunUrl,
+      reason: session.reason,
+      createdAt: session.createdAt,
+    };
+  }
+
+  private nextTurnBody(session: SessionRecord, turn: { runId: string; request: string; settings: RunSettings }): Record<string, unknown> {
+    return {
+      action: "turn",
+      session: session.id,
+      run: turn.runId,
+      request: turn.request,
+      repo: turn.settings.repo,
+      ref: turn.settings.ref,
+      model: resolveModels(turn.settings, this.config),
+      agent: turn.settings.agent,
+      android: turn.settings.android,
+      context: this.store.buildContext(session.threadId),
+    };
   }
 
   // ---------- ingestion ----------
@@ -322,11 +407,12 @@ export class PanelDO implements DurableObject {
     }
   }
 
-  private async dispatchRun(run: RunRecord, request: string, settings: RunSettings): Promise<string | undefined> {
+  private async dispatchRun(run: RunRecord, request: string, settings: RunSettings, sessionId?: string): Promise<string | undefined> {
     const context = this.store.buildContext(run.threadId);
     const resolvedModel = resolveModels(settings, this.config);
     const dispatchRequest: DispatchRequest = {
       runId: run.id,
+      sessionId,
       threadId: run.threadId,
       request,
       context,
@@ -427,6 +513,64 @@ export class PanelDO implements DurableObject {
       return json(this.ingestLog(run.id, body.log));
     }
 
+    // ---- session loop (X-Panel-Secret) ----
+    if (path === "/api/session/next" && method === "POST") {
+      this.requirePanelSecret(request);
+      const body = await readJson(request);
+      const session = this.store.getSession(asString(body.session));
+      if (!session) throw new HttpError(404, "Session not found.", "SESSION_NOT_FOUND");
+      const deadline = Date.now() + 25_000;
+      for (;;) {
+        const turn = session.queue.shift();
+        if (turn) {
+          session.currentRunId = turn.runId;
+          this.store.saveSession(session);
+          return json(this.nextTurnBody(session, turn));
+        }
+        if (session.state === "stopping") {
+          this.closeSession(session, "stopped from the panel");
+          return json({ action: "stop", reason: session.reason });
+        }
+        if (session.state === "closed") {
+          return json({ action: "stop", reason: session.reason || "session closed" });
+        }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) return json({ action: "wait", ttl: 5, session: this.sessionSummary(session) });
+        await this.waitForSession(session.id, remaining);
+      }
+    }
+
+    if (path === "/api/session/beat" && method === "POST") {
+      this.requirePanelSecret(request);
+      const body = await readJson(request);
+      const session = this.store.getSession(asString(body.session));
+      if (!session) throw new HttpError(404, "Session not found.", "SESSION_NOT_FOUND");
+      const ghId = this.githubRunIdFrom(body.github_run_id);
+      const ghUrl = sanitizeHttpUrl(body.github_run_url);
+      if (ghId) session.githubRunId = ghId;
+      if (ghUrl) session.githubRunUrl = ghUrl;
+      this.store.saveSession(session);
+      const runId = asString(body.run).trim() || session.currentRunId;
+      if (runId) {
+        const run = this.store.getRun(runId);
+        if (run && !isTerminalState(run.state)) {
+          const touched = this.store.touchHeartbeat(runId);
+          if (touched) this.publishRun(touched);
+        }
+      }
+      return json({ ok: true, stop: session.state === "stopping", session: this.sessionSummary(session) });
+    }
+
+    if (path === "/api/session/end" && method === "POST") {
+      this.requirePanelSecret(request);
+      const body = await readJson(request);
+      const session = this.store.getSession(asString(body.session));
+      if (!session) throw new HttpError(404, "Session not found.", "SESSION_NOT_FOUND");
+      const reason = truncateBytes(asString(body.reason).trim() || "session ended", 300);
+      if (session.state !== "closed") this.closeSession(session, reason);
+      return json({ ok: true, session: this.sessionSummary(session) });
+    }
+
     // ---- everything below needs a session ----
     this.requireAuth(request);
     if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") this.requireSameOrigin(request);
@@ -440,14 +584,18 @@ export class PanelDO implements DurableObject {
       const message = this.validateMessage(body.message);
       const settings = normalizeSettings(body.settings ?? defaultSettings(this.config), this.config);
       const thread = this.store.createThread(settings, message);
+      const session = this.store.createSession(thread);
       const run = this.store.createRun(thread, message, settings);
+      session.currentRunId = run.id;
+      this.store.saveSession(session);
       this.hub.publish(thread.id, "run", { run: this.store.toRunSummary(run) });
-      const warning = await this.dispatchRun(run, message, settings);
+      const warning = await this.dispatchRun(run, message, settings, session.id);
       const latestRun = this.store.getRun(run.id) ?? run;
       return json(
         {
           thread: this.store.threadSummary(thread),
           run: this.store.toRunDetail(latestRun),
+          session: this.sessionSummary(this.store.getSession(session.id)),
           ...(warning ? { warning } : {}),
         },
         201,
@@ -457,7 +605,7 @@ export class PanelDO implements DurableObject {
     const threadMatch = path.match(/^\/api\/threads\/([^/]+)$/u);
     if (threadMatch && method === "GET") {
       const thread = this.requireThread(decodeURIComponent(threadMatch[1]));
-      return json({ thread: this.store.getThreadDetail(thread.id) });
+      return json({ thread: this.store.getThreadDetail(thread.id), session: this.sessionSummary(this.store.openSessionForThread(thread.id)) });
     }
 
     if (threadMatch && method === "PATCH") {
@@ -487,21 +635,44 @@ export class PanelDO implements DurableObject {
     const messagesMatch = path.match(/^\/api\/threads\/([^/]+)\/messages$/u);
     if (messagesMatch && method === "POST") {
       const thread = this.requireThread(decodeURIComponent(messagesMatch[1]));
-      if (this.hasActiveRun(thread)) {
-        throw new HttpError(409, "Finish or cancel the current run before sending another message.", "RUN_ACTIVE");
-      }
       const body = await readJson(request);
       const message = this.validateMessage(body.message);
       const settings = normalizeSettings(body.settings ?? thread.settings, this.config);
       this.store.updateThreadSettings(thread, settings, true);
+
+      const open = this.store.openSessionForThread(thread.id);
+      if (open) {
+        // The session's Actions run is already alive: queue the turn instead of paying for a new run.
+        const run = this.store.createRun(thread, message, settings);
+        open.queue.push({ runId: run.id, request: message, settings, createdAt: nowIso() });
+        this.store.saveSession(open);
+        this.hub.publish(thread.id, "run", { run: this.store.toRunSummary(run) });
+        this.notifySession(open.id);
+        return json(
+          {
+            thread: this.store.threadSummary(thread),
+            run: this.store.toRunDetail(run),
+            session: this.sessionSummary(open),
+          },
+          201,
+        );
+      }
+
+      if (this.hasActiveRun(thread)) {
+        throw new HttpError(409, "Finish or cancel the current run before sending another message.", "RUN_ACTIVE");
+      }
+      const session = this.store.createSession(thread);
       const run = this.store.createRun(thread, message, settings);
+      session.currentRunId = run.id;
+      this.store.saveSession(session);
       this.hub.publish(thread.id, "run", { run: this.store.toRunSummary(run) });
-      const warning = await this.dispatchRun(run, message, settings);
+      const warning = await this.dispatchRun(run, message, settings, session.id);
       const latestRun = this.store.getRun(run.id) ?? run;
       return json(
         {
           thread: this.store.threadSummary(thread),
           run: this.store.toRunDetail(latestRun),
+          session: this.sessionSummary(this.store.getSession(session.id)),
           ...(warning ? { warning } : {}),
         },
         201,
@@ -529,8 +700,22 @@ export class PanelDO implements DurableObject {
     const cancelMatch = path.match(/^\/api\/runs\/([^/]+)\/cancel$/u);
     if (cancelMatch && method === "POST") {
       const run = this.requireRun(decodeURIComponent(cancelMatch[1]));
-      if (!isActiveState(run.state)) throw new HttpError(409, "This run is not active.", "RUN_NOT_ACTIVE");
+      // Stop means stop the session, not just this turn: the runner may be idle in its next-turn poll
+      // with every turn already reported "completed". Looking up the owning session first is what lets
+      // Stop work on an idle session instead of answering 409 because the last turn finished.
+      const owner = this.store.listSessions().find((candidate) => candidate.currentRunId === run.id && candidate.state !== "closed");
+      if (!isActiveState(run.state)) {
+        if (!owner) throw new HttpError(409, "This run is not active.", "RUN_NOT_ACTIVE");
+        await this.stopIdleSession(owner, run);
+        return json({ ok: true, stoppedSession: owner.id, session: this.sessionSummary(owner) });
+      }
       if (run.cancelRequested) return json({ ok: true, queued: true }, 202);
+      if (owner) {
+        owner.state = "stopping";
+        this.store.saveSession(owner);
+        this.notifySession(owner.id);
+        if (!run.githubRunId && owner.githubRunId) this.store.patchRun(run.id, { githubRunId: owner.githubRunId, githubRunUrl: owner.githubRunUrl });
+      }
       const marked = this.store.patchRun(run.id, { cancelRequested: true });
       if (marked) this.publishRun(marked);
 
@@ -542,6 +727,7 @@ export class PanelDO implements DurableObject {
 
       try {
         await this.performCancel(run.id);
+        if (owner && owner.state === "stopping") this.closeSession(owner, "stopped from the panel");
       } catch (error) {
         const current = this.store.getRun(run.id);
         if (current && isTerminalState(current.state)) return json({ ok: true, alreadyFinished: true });

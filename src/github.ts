@@ -5,6 +5,7 @@ import { stripTrailingSlash } from "./lib/util";
 
 export interface DispatchRequest {
   runId: string;
+  sessionId?: string;
   threadId: string;
   request: string;
   context: string;
@@ -28,20 +29,20 @@ export class BridgeError extends Error {
 
 export function buildClientPayload(request: DispatchRequest, config: AppConfig): Record<string, string> {
   const { settings } = request;
+  // GitHub caps repository_dispatch client_payload at 10 properties (422 above that). This is exactly
+  // 10: model_mode was folded away because a single model id is already "exact", and telegram_chat
+  // falls back to vars.TELEGRAM_CHAT_ID. Add a field here and you must remove one.
   return {
     request: request.request,
     context: request.context,
     repo: settings.repo,
     ref: settings.ref,
     model: request.resolvedModel,
-    model_mode: settings.modelMode,
     agent: settings.agent,
     android: settings.android ? "true" : "false",
-    // GitHub caps repository_dispatch client_payload at 10 properties. telegram_chat and session are
-    // dropped here: the workflow falls back to vars.TELEGRAM_CHAT_ID, and every v2 run starts a fresh
-    // opencode session anyway. Sending 12 was a hard 422 from GitHub.
     panel_run: request.runId,
     panel_url: config.publicUrl || "",
+    session: request.sessionId || "",
   };
 }
 

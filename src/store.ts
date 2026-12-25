@@ -18,6 +18,27 @@ export interface ThreadRecord {
   repo?: string;
 }
 
+export interface SessionTurn {
+  runId: string;
+  request: string;
+  settings: RunSettings;
+  createdAt: string;
+}
+
+export interface SessionRecord {
+  id: string;
+  threadId: string;
+  state: "open" | "stopping" | "closed";
+  createdAt: string;
+  updatedAt: string;
+  closedAt?: string;
+  reason?: string;
+  githubRunId?: string;
+  githubRunUrl?: string;
+  currentRunId?: string;
+  queue: SessionTurn[];
+}
+
 export interface RunRecord extends RunSummary {
   events: OpenCodeEvent[];
   report?: string;
@@ -47,6 +68,7 @@ export function isTerminalState(state: RunState | undefined): boolean {
 export class Store {
   private threads = new Map<string, ThreadRecord>();
   private runs = new Map<string, RunRecord>();
+  private sessions = new Map<string, SessionRecord>();
   private loaded = false;
   private sql: SqlStorage;
 
@@ -58,11 +80,20 @@ export class Store {
     this.sql.exec("CREATE TABLE IF NOT EXISTS threads (id TEXT PRIMARY KEY, json TEXT NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, json TEXT NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS events (run_id TEXT NOT NULL, seq INTEGER NOT NULL, json TEXT NOT NULL, PRIMARY KEY (run_id, seq))");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, json TEXT NOT NULL)");
   }
 
   ensureLoaded(): void {
     if (this.loaded) return;
     this.loaded = true;
+    for (const row of this.sql.exec("SELECT id, json FROM sessions").toArray()) {
+      try {
+        const parsed = JSON.parse(String(row.json)) as SessionRecord;
+        if (parsed && typeof parsed.id === "string" && Array.isArray(parsed.queue)) this.sessions.set(parsed.id, parsed);
+      } catch {
+        // skip unreadable row
+      }
+    }
     for (const row of this.sql.exec("SELECT id, json FROM threads").toArray()) {
       try {
         const parsed = JSON.parse(String(row.json)) as ThreadRecord;
@@ -189,6 +220,50 @@ export class Store {
     this.threads.delete(id);
     this.sql.exec("DELETE FROM threads WHERE id = ?", id);
     return thread;
+  }
+
+  // ---------- sessions ----------
+  createSession(thread: ThreadRecord): SessionRecord {
+    const now = nowIso();
+    const session: SessionRecord = {
+      id: newId("ses"),
+      threadId: thread.id,
+      state: "open",
+      createdAt: now,
+      updatedAt: now,
+      queue: [],
+    };
+    this.sessions.set(session.id, session);
+    this.writeSession(session);
+    return session;
+  }
+
+  private writeSession(session: SessionRecord): void {
+    this.sql.exec("INSERT OR REPLACE INTO sessions (id, thread_id, json) VALUES (?, ?, ?)", session.id, session.threadId, JSON.stringify(session));
+  }
+
+  saveSession(session: SessionRecord): void {
+    session.updatedAt = nowIso();
+    this.writeSession(session);
+  }
+
+  getSession(id: string): SessionRecord | undefined {
+    if (!/^ses_[A-Za-z0-9_-]+$/u.test(id)) return undefined;
+    return this.sessions.get(id);
+  }
+
+  openSessionForThread(threadId: string): SessionRecord | undefined {
+    for (const session of this.sessions.values()) {
+      // Only a live session takes new turns. "stopping" is a session whose Stop was pressed: its
+      // Actions run is being cancelled, so a new message must open a fresh session instead of
+      // queueing into a runner that is about to die.
+      if (session.threadId === threadId && session.state === "open") return session;
+    }
+    return undefined;
+  }
+
+  listSessions(): SessionRecord[] {
+    return [...this.sessions.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
   // ---------- runs ----------
